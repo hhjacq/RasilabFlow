@@ -53,6 +53,9 @@ dotSizeDict = {
     'Bigger': 10
 }
 
+# Reference event count for density shading: a sample with fewer events than this appears proportionally dimmer
+DENSITY_REF_EVENTS = 20000
+
 class cachedStats():
     def __init__(self) -> None:
         self.smplItems = []
@@ -123,6 +126,8 @@ class plotCanvas(FigureCanvasQTAgg):
         ):
 
         self.curPlotType = plotType
+        self.nGatedEvents = 0
+        self.nDrawnEvents = 0
         self.ax.clear()
         self.ax.autoscale(False)
         self.navigationBar.update()
@@ -165,10 +170,17 @@ class plotCanvas(FigureCanvasQTAgg):
 
                 
         # Plot dots, histogram or density plot
-        if plotType == 'Dot plot' or plotType == 'Density plot':
+        if plotType in ('Dot plot', 'Density plot', 'Topography'):
             # plot dots and density plot
             self.cachedPlotStats.chnls = chnls
             dotAlpha = dotOpacity / 100
+
+            self.nGatedEvents = sum(len(g) for g in gatedSmpls)
+            self.nDrawnEvents = self.nGatedEvents
+            if perfModeN and plotType != 'Topography':
+                # performance mode randomly subsamples, so not every gated event is drawn
+                self.nDrawnEvents = (sum(min(len(g), int(perfModeN / len(gatedSmpls))) for g in gatedSmpls)
+                                     if plotType == 'Dot plot' else min(self.nGatedEvents, perfModeN))
 
             if plotType == 'Dot plot':
                 plot_dots = lambda smpl, smplItem : self.ax.plot(smpl[:, xChnl], smpl[:, yChnl], '.', mew=0,
@@ -189,9 +201,17 @@ class plotCanvas(FigureCanvasQTAgg):
                     for gatedSmpl, smplItem in zip(gatedSmpls, smplItems):
                         plot_dots(gatedSmpl, smplItem)
             
+            elif plotType == 'Topography':
+                # FACSDiva-style contour plot. Levels are global, so sparse samples have fewer/lower contours
+                if len(gatedSmpls) > 1:
+                    plotLabel = 'All Selected Samples'
+                else:
+                    plotLabel = smplItems[0].displayName
+                self.draw_topography(gatedSmpls, xChnl, yChnl, axScales, perfModeN, plotLabel)
+
             elif plotType == 'Density plot':
 
-                sampledSmpl, smplMask, cmap = self.density_by_kde(gatedSmpls, xChnl, yChnl, axScales, perfModeN)
+                sampledSmpl, smplMask, cmap, cmapMax = self.density_by_kde(gatedSmpls, xChnl, yChnl, axScales, perfModeN)
 
                 # determine the proper label for the legend
                 if len(gatedSmpls) > 1:
@@ -202,7 +222,7 @@ class plotCanvas(FigureCanvasQTAgg):
                 # plotting
                 scatter2d(sampledSmpl[smplMask, :], self.ax, channels=[xChnl, yChnl], 
                           c=cmap, xscale=axScales[0], yscale=axScales[1],
-                          cmap = 'plasma', label=plotLabel, s=dotSizeDict[dotSize], alpha=dotAlpha, linewidths=0)
+                          cmap = 'plasma', vmin=0, vmax=cmapMax, label=plotLabel, s=dotSizeDict[dotSize], alpha=dotAlpha, linewidths=0)
 
             if isinstance(quad_split, quadrant):
             # Draw quadrant if selected
@@ -438,8 +458,13 @@ class plotCanvas(FigureCanvasQTAgg):
         
         # Show the percentage of (gated) events that fall outside the current view
         self.outOfViewPerc = self.calcOutOfViewPerc(gatedSmpls, xChnl, yChnl, plotType)
+        viewText = []
         if self.outOfViewPerc is not None and self.outOfViewPerc > 0:
-            self.ax.text(0.5, 0.01, '{:.2f}% events out of view'.format(self.outOfViewPerc),
+            viewText.append('{:.2f}% events out of view'.format(self.outOfViewPerc))
+        if self.nDrawnEvents < self.nGatedEvents:
+            viewText.append('showing {:,} of {:,} events (performance mode)'.format(self.nDrawnEvents, self.nGatedEvents))
+        if viewText:
+            self.ax.text(0.5, 0.01, '\n'.join(viewText),
                          transform=self.ax.transAxes, fontsize='small', ha='center', va='bottom',
                          bbox=dict(facecolor='w', alpha=0.6, edgecolor='none'))
 
@@ -467,7 +492,7 @@ class plotCanvas(FigureCanvasQTAgg):
                 continue
             xs = np.asarray(smpl[:, xChnl])
             out = ~((xs >= xlo) & (xs <= xhi))
-            if plotType in ('Dot plot', 'Density plot'):
+            if plotType in ('Dot plot', 'Density plot', 'Topography'):
                 ys = np.asarray(smpl[:, yChnl])
                 out |= ~((ys >= ylo) & (ys <= yhi))
             total += len(xs)
@@ -597,7 +622,57 @@ class plotCanvas(FigureCanvasQTAgg):
         G_kde.set_bandwidth(G_kde.factor / (kde_size**(-1./6)) * (len(transformed_sampledSmpl)**(-1./6)))
         cmap = G_kde(transformed_sampledSmpl[smplMask, :].T)
 
-        return sampledSmpl, smplMask, cmap
+        # Global shading: scale by the number of gated events so the color reflects absolute
+        # density (events per unit area) rather than being relative to the densest spot of this plot.
+        nEvents = sum(len(smpl) for smpl in gatedSmpls)
+        cmap = cmap * nEvents
+        cmapMax = (cmap.max() / nEvents) * max(nEvents, DENSITY_REF_EVENTS) if len(cmap) else 1
+
+        return sampledSmpl, smplMask, cmap, cmapMax
+
+    def draw_topography(self, gatedSmpls, xChnl, yChnl, axScales, perfModeN, label, kde_size=1024, gridN=150, nLevels=10):
+        """Draw contour lines of the event density (FACSDiva-style topography plot)."""
+        sampledSmpl, smplMask, dens, densMax = self.density_by_kde(gatedSmpls, xChnl, yChnl, axScales, perfModeN, kde_size)
+        pts = np.asarray(sampledSmpl[smplMask][:, [xChnl, yChnl]], dtype=float)
+        if len(pts) < 3:
+            return
+
+        # Evaluate density on a regular grid in transformed (display) space, same as the KDE
+        fwd, back = [], []
+        for chnl, scale in zip([xChnl, yChnl], axScales):
+            if scale == 'logicle':
+                lt = _LogicleTransform(data=sampledSmpl[:, chnl], channel=chnl)
+                fwd.append(lt.inverted().transform_non_affine); back.append(lt.transform_non_affine)
+            elif scale == 'log':
+                fwd.append(np.log10); back.append(lambda v: 10 ** v)
+            else:
+                fwd.append(lambda v: v); back.append(lambda v: v)
+        tx, ty = fwd[0](pts[:, 0]), fwd[1](pts[:, 1])
+        ok = np.isfinite(tx) & np.isfinite(ty)
+        tx, ty = tx[ok], ty[ok]
+        if len(tx) < 3:
+            return
+        gx = np.linspace(tx.min(), tx.max(), gridN)
+        gy = np.linspace(ty.min(), ty.max(), gridN)
+        GX, GY = np.meshgrid(gx, gy)
+
+        nEvents = sum(len(smpl) for smpl in gatedSmpls)
+        kdeIdx = np.random.default_rng(43).choice(len(tx), size=min(len(tx), kde_size), replace=False)
+        G_kde = gaussian_kde(np.vstack([(tx[kdeIdx] - tx.min()) / (np.ptp(tx) or 1),
+                                        (ty[kdeIdx] - ty.min()) / (np.ptp(ty) or 1)]))
+        Z = G_kde(np.vstack([(GX.ravel() - tx.min()) / (np.ptp(tx) or 1),
+                             (GY.ravel() - ty.min()) / (np.ptp(ty) or 1)])).reshape(GX.shape) * nEvents
+
+        # Global levels, same reference as the density plot shading
+        vmax = (Z.max() / nEvents) * max(nEvents, DENSITY_REF_EVENTS)
+        levels = np.linspace(0, vmax, nLevels + 1)[1:]
+        levels = levels[levels <= Z.max()]
+        if len(levels) == 0:
+            return
+        cs = self.ax.contour(back[0](GX), back[1](GY), Z, levels=levels, cmap='plasma',
+                             vmin=0, vmax=vmax, linewidths=1)
+        if cs.legend_elements()[0]:
+            cs.set_label(label)
 
 
     # Update axis limites with lims. If 'auto', set auto axis. If None, then do nothing for that axis

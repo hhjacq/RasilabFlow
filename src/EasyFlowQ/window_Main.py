@@ -350,7 +350,7 @@ class mainUi(QtWidgets.QMainWindow):
             else:
                 logicleParams.append(None)
 
-        if plotType == 'Dot plot' or plotType == 'Density plot':
+        if plotType in ('Dot plot', 'Density plot', 'Topography'):
             if self.sender() == self.addRectGateAct:
                 self.statusbar.showMessage('Left click to start a rectangle gate; click again to close; ESC to cancel.', 0)
                 self.gateEditor = rectGateEditor(self.mpl_canvas.ax, canvasParam=(self.curChnls, axScales, logicleParams))
@@ -373,7 +373,7 @@ class mainUi(QtWidgets.QMainWindow):
     def handle_AddQuad(self):
         plotType, axScales, *_ = self.figOpsPanel.curFigOptions
 
-        if plotType == 'Dot plot' or plotType == 'Density plot':
+        if plotType in ('Dot plot', 'Density plot', 'Topography'):
             self.statusbar.showMessage('Left click to confirm, Right click to cancel', 0)
             self.quadEditor = quadrantEditor(self.mpl_canvas.ax, canvasParam=(self.curChnls, axScales))
             self.quadEditor.quadrantConfirmed.connect(self.loadQuadrant)
@@ -668,7 +668,7 @@ class mainUi(QtWidgets.QMainWindow):
         if isinstance(curSelectedGate, polygonGate):
 
             # check if the current plot is compatible with the gate
-            isRightPlotType = plotType in ['Dot plot', 'Density plot']
+            isRightPlotType = plotType in ['Dot plot', 'Density plot', 'Topography']
             isRightChnls = self.curChnls == curSelectedGate.chnls
             isRightAxScales = list(axScales) == curSelectedGate.axScales
 

@@ -503,6 +503,13 @@
         </property>
        </widget>
       </item>
+      <item row="2" column="0">
+       <widget class="QRadioButton" name="topoRadio">
+        <property name="text">
+         <string>Topography</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
