@@ -436,6 +436,13 @@ class plotCanvas(FigureCanvasQTAgg):
         if plotType == 'Stacked histo':
             self.ax.set_yticks([], [])            
         
+        # Show the percentage of (gated) events that fall outside the current view
+        self.outOfViewPerc = self.calcOutOfViewPerc(gatedSmpls, xChnl, yChnl, plotType)
+        if self.outOfViewPerc is not None and self.outOfViewPerc > 0:
+            self.ax.text(0.5, 0.01, '{:.2f}% events out of view'.format(self.outOfViewPerc),
+                         transform=self.ax.transAxes, fontsize='small', ha='center', va='bottom',
+                         bbox=dict(facecolor='w', alpha=0.6, edgecolor='none'))
+
         self.draw_idle()
         self.signal_AxLimsUpdated.emit(self.ax.get_xlim(), self.ax.get_ylim())
 
@@ -447,6 +454,27 @@ class plotCanvas(FigureCanvasQTAgg):
         self.cachedPlotStats.splitFracs = sFracs
         self.cachedPlotStats.selectedGateItem = selectedGateItem
         self.signal_PlotUpdated.emit(self.cachedPlotStats)
+
+    def calcOutOfViewPerc(self, gatedSmpls, xChnl, yChnl, plotType):
+        """Percentage of gated events outside the current axes limits (None if no events).
+        Histograms only consider the x axis, as y is not a data dimension."""
+        xlo, xhi = sorted(self.ax.get_xlim())
+        ylo, yhi = sorted(self.ax.get_ylim())
+        total = 0
+        outside = 0
+        for smpl in gatedSmpls:
+            if len(smpl) == 0:
+                continue
+            xs = np.asarray(smpl[:, xChnl])
+            out = ~((xs >= xlo) & (xs <= xhi))
+            if plotType in ('Dot plot', 'Density plot'):
+                ys = np.asarray(smpl[:, yChnl])
+                out |= ~((ys >= ylo) & (ys <= yhi))
+            total += len(xs)
+            outside += int(out.sum())
+        if total == 0:
+            return None
+        return outside / total * 100
 
     def handler_EvokeFF(self):
         from FigureForge.main import create_MainWindow
